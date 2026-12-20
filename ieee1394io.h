@@ -32,6 +32,7 @@ using std::string;
 using std::deque;
 
 #include "hdvframe.h"
+#include "dif_align.h"
 
 class Frame;
 
@@ -145,13 +146,13 @@ private:
 	/// Raw iso receive mode (bypasses libiec61883 DV frame buffer)
 	bool m_rawIsoMode;
 	raw1394handle_t m_rawIsoHandle;
-	unsigned char *m_rawIsoFrameBuf;
-	int m_rawIsoBufCapacity;
+	/// reassembles whole, continuous DIF frames from the iso payloads
+	DifFrameAligner m_rawIsoAligner;
 	int m_rawIsoFrameSize;
-	int m_rawIsoFrameOffset;
-	int m_rawIsoAlignOffset;
 	int m_rawIsoFixApt;
 	bool m_rawIsoSynced;
+	/// aligner lock count last reported (debug output)
+	int m_rawIsoLocks;
 
 public:
 

@@ -325,13 +325,10 @@ iec61883Reader::iec61883Reader( int p, int c, int bufSize,
 	m_mpeg2Started = false;
 	m_rawIsoMode = false;
 	m_rawIsoHandle = NULL;
-	m_rawIsoFrameBuf = NULL;
-	m_rawIsoBufCapacity = 0;
 	m_rawIsoFrameSize = 0;
-	m_rawIsoFrameOffset = 0;
-	m_rawIsoAlignOffset = -1;
 	m_rawIsoFixApt = -1;
 	m_rawIsoSynced = false;
+	m_rawIsoLocks = 0;
 }
 
 
@@ -474,11 +471,7 @@ void iec61883Reader::Close()
 		raw1394_destroy_handle( m_rawIsoHandle );
 		m_rawIsoHandle = NULL;
 	}
-	if ( m_rawIsoFrameBuf != NULL )
-	{
-		delete[] m_rawIsoFrameBuf;
-		m_rawIsoFrameBuf = NULL;
-	}
+	m_rawIsoAligner.Free();
 	if ( m_iec61883_dv != NULL )
 	{
 		iec61883_dv_fb_close( m_iec61883_dv );
@@ -510,133 +503,31 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 		fprintf( stderr, "RawDvIsoHandler: receiving data, len=%u "
 			"channel=%d\n", len, channel );
 
-	// Need CIP header (tag=1) with payload
-	if ( tag != 1 || len <= 8 )
+	// Need CIP header (tag=1) with DV (FMT 0x00) payload
+	if ( tag != 1 )
+		return RAW1394_ISO_OK;
+	const unsigned char *payload = NULL;
+	int payloadLen = DifCipPayload( data, len, &payload );
+	if ( payloadLen <= 0 )
 		return RAW1394_ISO_OK;
 
-	// Check FMT = 0x00 (DV)
-	unsigned char fmt = data[4] & 0x3F;
-	if ( fmt != 0x00 )
-		return RAW1394_ISO_OK;
+	DifFrameAligner &aligner = self->m_rawIsoAligner;
+	aligner.Append( payload, payloadLen );
 
-	int payloadLen = len - 8;
-	if ( payloadLen == 0 )
-		return RAW1394_ISO_OK;
-
-	unsigned char *payload = data + 8;
-
-	// Append payload to accumulation buffer
-	if ( self->m_rawIsoFrameOffset + payloadLen > self->m_rawIsoBufCapacity )
+	// Deliver whole frames.  The aligner locks onto the header block of
+	// channel 0, DIF sequence 0, checks every frame for continuity and
+	// resyncs after lost or short packets (see dif_align.cc).
+	unsigned char *frame;
+	while ( ( frame = aligner.GetFrame() ) != NULL )
 	{
-		// Buffer overflow — should not happen, reset
-		self->m_rawIsoFrameOffset = 0;
-		return RAW1394_ISO_OK;
-	}
-	memcpy( self->m_rawIsoFrameBuf + self->m_rawIsoFrameOffset,
-		payload, payloadLen );
-	self->m_rawIsoFrameOffset += payloadLen;
-
-	// Phase 1: Find DIF frame alignment.
-	// For DVCPRO HD (4 channels), FSC toggles per channel so we
-	// cannot use FSC transitions for frame boundaries.  Instead,
-	// align to the first DIF header block (SCT=0, DSN=0).
-	// For DVCPRO50 (2 channels), use FSC=1→FSC=0 transitions.
-	if ( self->m_rawIsoAlignOffset < 0 )
-	{
-		// Need at least one full frame to scan
-		if ( self->m_rawIsoFrameOffset < self->m_rawIsoFrameSize )
-			return RAW1394_ISO_OK;
-
-		int alignOff = -1;
-
-		if ( self->m_rawIsoFrameSize <= DVCPRO50_PAL_FRAME_SIZE )
+		if ( d_all && aligner.GetLocks() != self->m_rawIsoLocks )
 		{
-			// DVCPRO50: use FSC transitions for alignment
-			int prevFsc = -1;
-			for ( int off = 0; off + 80 <= self->m_rawIsoFrameOffset;
-				off += 80 )
-			{
-				int sct = ( self->m_rawIsoFrameBuf[off] >> 5 ) & 7;
-				if ( sct == 0 )
-				{
-					int fsc = ( self->m_rawIsoFrameBuf[off+1]
-						>> 3 ) & 1;
-					if ( prevFsc == 1 && fsc == 0 )
-					{
-						alignOff = off;
-						break;
-					}
-					prevFsc = fsc;
-				}
-			}
-		}
-		else
-		{
-			// DVCPRO HD: FSC toggles per channel, so scan for
-			// the pattern DSN=9 followed by DSN=0 which marks
-			// a channel boundary.  Count 4 such boundaries to
-			// find a frame start (or use the first DSN=0 found
-			// after a DSN=9).
-			int prevDsn = -1;
-			for ( int off = 0; off + 80 <= self->m_rawIsoFrameOffset;
-				off += 80 )
-			{
-				int sct = ( self->m_rawIsoFrameBuf[off] >> 5 ) & 7;
-				if ( sct == 0 )
-				{
-					int dsn = ( self->m_rawIsoFrameBuf[off+1]
-						>> 4 ) & 0x0F;
-					if ( prevDsn == 9 && dsn == 0 )
-					{
-						alignOff = off;
-						break;
-					}
-					prevDsn = dsn;
-				}
-			}
+			self->m_rawIsoLocks = aligner.GetLocks();
+			fprintf( stderr, "DIF frame alignment: locked on channel 0 "
+				"sequence 0 (frame_size=%d, lock #%d)\n",
+				self->m_rawIsoFrameSize, self->m_rawIsoLocks );
 		}
 
-		if ( alignOff < 0 )
-		{
-			// Fall back to first header block
-			for ( int off = 0; off + 80 <= self->m_rawIsoFrameOffset;
-				off += 80 )
-			{
-				int sct = ( self->m_rawIsoFrameBuf[off] >> 5 ) & 7;
-				if ( sct == 0 )
-				{
-					alignOff = off;
-					break;
-				}
-			}
-		}
-
-		if ( alignOff >= 0 )
-		{
-			self->m_rawIsoAlignOffset = alignOff;
-			if ( d_all )
-				fprintf( stderr, "DIF frame alignment: offset=%d "
-					"bytes (%d DIF blocks), frame_size=%d\n",
-					alignOff, alignOff / 80,
-					self->m_rawIsoFrameSize );
-			int remaining = self->m_rawIsoFrameOffset - alignOff;
-			if ( remaining > 0 )
-				memmove( self->m_rawIsoFrameBuf,
-					self->m_rawIsoFrameBuf + alignOff, remaining );
-			self->m_rawIsoFrameOffset = remaining;
-		}
-		else
-		{
-			self->m_rawIsoAlignOffset = 0;
-			if ( d_all )
-				fprintf( stderr, "DIF frame alignment: no headers "
-					"found, using unaligned\n" );
-		}
-	}
-
-	// Phase 2: Deliver aligned frames
-	while ( self->m_rawIsoFrameOffset >= self->m_rawIsoFrameSize )
-	{
 		// Dump DIF header info for first frame
 		if ( !self->m_rawIsoSynced )
 		{
@@ -650,26 +541,26 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 				for ( int off = 0; off + 80 <= self->m_rawIsoFrameSize;
 					off += 80 )
 				{
-					int sct = ( self->m_rawIsoFrameBuf[off] >> 5 ) & 7;
+					int sct = ( frame[off] >> 5 ) & 7;
 					if ( sct == 0 )
 					{
-						int dsn = ( self->m_rawIsoFrameBuf[off + 1] >> 4 ) & 0x0F;
-						int fsc = ( self->m_rawIsoFrameBuf[off + 1] >> 3 ) & 1;
-						int apt = self->m_rawIsoFrameBuf[off + 4] & 0x07;
-						int tf1a = ( self->m_rawIsoFrameBuf[off + 4] >> 5 ) & 1;
+						int dsn = ( frame[off + 1] >> 4 ) & 0x0F;
+						int fsc = ( frame[off + 1] >> 3 ) & 1;
+						int apt = frame[off + 4] & 0x07;
+						int tf1a = ( frame[off + 4] >> 5 ) & 1;
 						fprintf( stderr, "  Seq %2d @ offset %6d: "
 							"SCT=0 DSN=%d FSC=%d APT=%d TF1a=%d "
 							"bytes[0..7]: %02x %02x %02x %02x %02x "
 							"%02x %02x %02x\n",
 							seqNum, off, dsn, fsc, apt, tf1a,
-							self->m_rawIsoFrameBuf[off],
-							self->m_rawIsoFrameBuf[off+1],
-							self->m_rawIsoFrameBuf[off+2],
-							self->m_rawIsoFrameBuf[off+3],
-							self->m_rawIsoFrameBuf[off+4],
-							self->m_rawIsoFrameBuf[off+5],
-							self->m_rawIsoFrameBuf[off+6],
-							self->m_rawIsoFrameBuf[off+7] );
+							frame[off],
+							frame[off+1],
+							frame[off+2],
+							frame[off+3],
+							frame[off+4],
+							frame[off+5],
+							frame[off+6],
+							frame[off+7] );
 						seqNum++;
 					}
 				}
@@ -691,8 +582,7 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 					for ( int p = 0; p < 15; p++ )
 					{
 						int poff = voff + p * 5;
-						unsigned char hdr =
-							self->m_rawIsoFrameBuf[poff];
+						unsigned char hdr = frame[poff];
 						if ( hdr == 0x60 || hdr == 0x61 )
 						{
 							fprintf( stderr,
@@ -700,11 +590,11 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 								" %02x %02x %02x %02x"
 								" %02x\n",
 								hdr, poff,
-								self->m_rawIsoFrameBuf[poff],
-								self->m_rawIsoFrameBuf[poff+1],
-								self->m_rawIsoFrameBuf[poff+2],
-								self->m_rawIsoFrameBuf[poff+3],
-								self->m_rawIsoFrameBuf[poff+4]
+								frame[poff],
+								frame[poff+1],
+								frame[poff+2],
+								frame[poff+3],
+								frame[poff+4]
 							);
 						}
 					}
@@ -712,126 +602,31 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 			}
 		}
 
-		// Reorder and normalize DVCPRO HD channels.
-		//
-		// The camera sends 4 channels per DIF frame (480000 bytes).
-		// ffmpeg's 720p decoder reads 240000 bytes per frame
-		// (n_difchan=2), so it naturally splits our 480000 bytes
-		// into Frame A (ch0+1) and Frame B (ch2+3).
-		//
-		// Channel identity from camera byte1 lower nibble:
-		//   0x07: FSC=0, FSP=1  →  channel 0
-		//   0x0F: FSC=1, FSP=1  →  channel 1
-		//   0x03: FSC=0, FSP=0  →  channel 2
-		//   0x0B: FSC=1, FSP=0  →  channel 3
-		//
-		// FSP (bit 2) is critical for 720p: ffmpeg's decoder
-		// checks (buf[1] & 0x0C) to apply macroblock Y-coordinate
-		// displacement for Frame B.  Channels 2,3 must have FSP=0.
-		//
-		// Order by FSP (bit2): same mapping for 1080i and 720p.
+		// Reorder DVCPRO HD channels into 0..3 and normalise the
+		// header blocks (FSC/FSP/reserved bits, APT=4); DVCPRO50
+		// frames are passed through.
 		if ( self->m_rawIsoFixApt >= 0 &&
 			self->m_rawIsoFrameSize >= 480000 )
-		{
-			int channelSize = self->m_rawIsoFrameSize / 4;
-
-			// Map byte1 signature to channel index
-			// (group by FSP/bit2, same for all formats)
-			int srcPos[4] = { -1, -1, -1, -1 };
-			for ( int ch = 0; ch < 4; ch++ )
-			{
-				int sig = self->m_rawIsoFrameBuf[
-					ch * channelSize + 1 ] & 0x0F;
-				int slot;
-				switch ( sig )
-				{
-					case 0x07: slot = 0; break;
-					case 0x0F: slot = 1; break;
-					case 0x03: slot = 2; break;
-					case 0x0B: slot = 3; break;
-					default:   slot = ch; break;
-				}
-				srcPos[slot] = ch;
-			}
-
-			// Reorder if needed
-			bool needReorder = false;
-			for ( int i = 0; i < 4; i++ )
-			{
-				if ( srcPos[i] < 0 ) srcPos[i] = i;
-				if ( srcPos[i] != i ) needReorder = true;
-			}
-			if ( needReorder )
-			{
-				unsigned char *temp = self->m_rawIsoFrameBuf
-					+ 2 * self->m_rawIsoFrameSize;
-				memcpy( temp, self->m_rawIsoFrameBuf,
-					self->m_rawIsoFrameSize );
-				for ( int i = 0; i < 4; i++ )
-					memcpy( self->m_rawIsoFrameBuf
-						+ i * channelSize,
-						temp + srcPos[i] * channelSize,
-						channelSize );
-			}
-
-			// Normalize DIF headers: set correct FSC, FSP, R,
-			// and APT per channel index.
-			//
-			// Per-channel byte1 lower nibble (from ffmpeg dvenc.c):
-			//   Ch0: FSC=0 FSP=1 R=11 → 0x07
-			//   Ch1: FSC=1 FSP=1 R=11 → 0x0F
-			//   Ch2: FSC=0 FSP=0 R=11 → 0x03
-			//   Ch3: FSC=1 FSP=0 R=11 → 0x0B
-			static const unsigned char chLower[4] =
-				{ 0x07, 0x0F, 0x03, 0x0B };
-
-			for ( int off = 0; off + 80 <=
-				self->m_rawIsoFrameSize; off += 80 )
-			{
-				int sct = ( self->m_rawIsoFrameBuf[off]
-					>> 5 ) & 7;
-				if ( sct == 0 )
-				{
-					int chIdx = off / channelSize;
-					if ( chIdx > 3 ) chIdx = 3;
-					self->m_rawIsoFrameBuf[off + 1] =
-						( self->m_rawIsoFrameBuf[off + 1]
-						& 0xF0 )
-						| chLower[chIdx];
-					self->m_rawIsoFrameBuf[off + 4] =
-						( self->m_rawIsoFrameBuf[off + 4]
-						& 0xF8 )
-						| ( self->m_rawIsoFixApt & 0x07 );
-				}
-			}
-		}
+			DifNormalizeHdFrame( frame, self->m_rawIsoFrameSize,
+				self->m_rawIsoFixApt, aligner.GetScratch() );
 		else if ( self->m_rawIsoFixApt >= 0 )
-		{
-			// Non-HD: just fix APT
-			for ( int off = 0; off + 80 <=
-				self->m_rawIsoFrameSize; off += 80 )
-			{
-				int sct = ( self->m_rawIsoFrameBuf[off]
-					>> 5 ) & 7;
-				if ( sct == 0 )
-				{
-					self->m_rawIsoFrameBuf[off + 4] =
-						( self->m_rawIsoFrameBuf[off + 4]
-						& 0xF8 )
-						| ( self->m_rawIsoFixApt & 0x07 );
-				}
-			}
-		}
+			DifFixApt( frame, self->m_rawIsoFrameSize,
+				self->m_rawIsoFixApt );
 
-		self->Handler( self->m_rawIsoFrameBuf,
-			self->m_rawIsoFrameSize, 0 );
+		self->Handler( frame, self->m_rawIsoFrameSize, 0 );
+		aligner.ConsumeFrame();
+	}
 
-		int remaining = self->m_rawIsoFrameOffset - self->m_rawIsoFrameSize;
-		if ( remaining > 0 )
-			memmove( self->m_rawIsoFrameBuf,
-				self->m_rawIsoFrameBuf + self->m_rawIsoFrameSize,
-				remaining );
-		self->m_rawIsoFrameOffset = remaining;
+	// Frames lost to a broken stream (lost or short packets) are not
+	// written; report them as damaged frames.
+	int lost = aligner.TakeDroppedFrames();
+	if ( lost > 0 )
+	{
+		self->badFrames += lost;
+		if ( d_all )
+			fprintf( stderr, "DIF frame alignment: stream broken "
+				"(lost or short packets), dropped %d frame(s), "
+				"resyncing\n", lost );
 	}
 
 	return RAW1394_ISO_OK;
@@ -1068,12 +863,11 @@ bool iec61883Reader::StartReceive()
 		else
 			m_rawIsoFrameSize = pal ? DVCPRO50_PAL_FRAME_SIZE
 				: DVCPRO50_NTSC_FRAME_SIZE;
-		// Need 3× capacity for alignment detection across
-		// frame boundaries (must see two FSC transitions).
-		m_rawIsoBufCapacity = m_rawIsoFrameSize * 3;
-		m_rawIsoFrameBuf = new unsigned char[ m_rawIsoBufCapacity ];
-		m_rawIsoFrameOffset = 0;
-		m_rawIsoAlignOffset = -1;
+		// Frames are aligned on the header block of channel 0,
+		// DIF sequence 0: 4 channels for DVCPRO HD (1080i, or two
+		// 720p frames A=ch0+1, B=ch2+3), 2 for DVCPRO50.
+		m_rawIsoAligner.Init( m_rawIsoFrameSize, probeFn >= 2 ? 4 : 2 );
+		m_rawIsoLocks = 0;
 		// DVCPRO HD cameras may report APT=1 in DIF headers;
 		// fix to APT=4 so decoders use correct shuffle tables.
 		// Also normalizes FSC and reserved bits per channel.

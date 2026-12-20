@@ -2,7 +2,8 @@ AM_CXXFLAGS = -D_REENTRANT -D_FILE_OFFSET_BITS=64
 AM_CFLAGS   = -D_REENTRANT -D_FILE_OFFSET_BITS=64
 
 AUTOMAKE_OPTIONS = foreign
-EXTRA_DIST       = ChangeLog TODO dvgrab.dox dvgrab.spec dvgrab.1 NEWS
+EXTRA_DIST       = ChangeLog TODO dvgrab.dox dvgrab.spec dvgrab.1 NEWS \
+	tests/run.sh tests/test_dif_align.cc
 man_MANS         = dvgrab.1
 bin_PROGRAMS     = dvgrab
 #noinst_PROGRAMS  = riffdump rawdump
@@ -12,7 +13,7 @@ dvgrab_SOURCES = affine.h avi.cc avi.h dvframe.cc dvframe.h dvgrab.cc dvgrab.h \
 	hdvframe.cc hdvframe.h iec13818-1.cc iec13818-1.h iec13818-2.cc iec13818-2.h \
 	ieee1394io.cc ieee1394io.h io.c io.h main.cc raw1394util.c raw1394util.h riff.cc \
 	riff.h smiltime.cc smiltime.h stringutils.cc stringutils.h v4l2reader.h v4l2reader.cc \
-	srt.h srt.cc
+	srt.h srt.cc dif_align.h dif_align.cc
 
 AM_CPPFLAGS =	\
 	@LIBRAW1394_CFLAGS@ \
@@ -29,6 +30,11 @@ dvgrab_LDADD = \
 #riffdump_SOURCES = error.cc error.h riffdump.cc avi.h riff.h avi.cc riff.cc dvframe.h dvframe.cc frame.h
 
 #rawdump_SOURCES  = rawdump.c
+
+# standalone tests (no FireWire libraries needed): make check, or tests/run.sh
+
+check-local:
+	$(SHELL) $(srcdir)/tests/run.sh
 
 # a C++ formatter
 
