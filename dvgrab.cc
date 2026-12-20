@@ -789,6 +789,7 @@ void DVgrab::startCapture()
 			// stable until we unlock.
 			m_reader->GetDroppedFrames();
 			m_reader->GetBadFrames();
+			m_reader->GetLostFrames();
 			m_dropped_frames = 0;
 			m_bad_frames = 0;
 
@@ -1133,7 +1134,9 @@ void DVgrab::captureThreadRun()
 		// Wait for the reader to indicate that something has happened
 		m_reader->WaitForAction( );
 
-		int dropped = m_reader->GetDroppedFrames();
+		int underruns = m_reader->GetDroppedFrames();
+		int lost = m_reader->GetLostFrames();
+		int dropped = underruns + lost;
 		int badFrames = m_reader->GetBadFrames();
 
 		// Get the next frame
@@ -1148,8 +1151,12 @@ void DVgrab::captureThreadRun()
 		if ( dropped > 0 )
 		{
 			m_dropped_frames += dropped;
-			sendFrameDroppedStatus( "buffer underrun near",
-				"This error means that the frames could not be written fast enough." );
+			if ( underruns > 0 )
+				sendFrameDroppedStatus( "buffer underrun near",
+					"This error means that the frames could not be written fast enough." );
+			if ( lost > 0 )
+				sendFrameDroppedStatus( "frame lost near",
+					"This means that FireWire packets were lost; the incomplete frames were not written." );
 			
 			if ( m_lockstep && m_frame_count > 0 )
 			{

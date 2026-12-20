@@ -99,6 +99,7 @@ extern volatile sig_atomic_t g_done;
 IEEE1394Reader::IEEE1394Reader( int c, int bufSize, bool hdv ) :
 	droppedFrames( 0 ),
 	badFrames( 0 ),
+	lostFrames( 0 ),
 	currentFrame( NULL ),
 	channel( c ),
 	isRunning( false ),
@@ -217,6 +218,20 @@ int IEEE1394Reader::GetDroppedFrames( void )
 }
 
 
+/** Return the number of frames lost to missing FireWire packets since
+    last call (not written at all, unlike the incomplete frames)
+*/
+
+int IEEE1394Reader::GetLostFrames( void )
+{
+	pthread_mutex_lock( &mutex );
+	int n = lostFrames;
+	lostFrames = 0;
+	pthread_mutex_unlock( &mutex );
+	return n;
+}
+
+
 /** Return the number of incomplete frames since last call
 */
 
@@ -329,6 +344,7 @@ iec61883Reader::iec61883Reader( int p, int c, int bufSize,
 	m_rawIsoFixApt = -1;
 	m_rawIsoSynced = false;
 	m_rawIsoLocks = 0;
+	m_rawIsoNoLockWarned = false;
 }
 
 
@@ -508,11 +524,22 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 		return RAW1394_ISO_OK;
 	const unsigned char *payload = NULL;
 	int payloadLen = DifCipPayload( data, len, &payload );
-	if ( payloadLen <= 0 )
+	if ( payloadLen < 0 )
 		return RAW1394_ISO_OK;
 
+	// Every DV packet, empty ones included, goes through the packet
+	// counter: CIP DBC, receive cycle and the dropped count show lost
+	// packets that the DIF data cannot (a gap of whole frames).
+	int lostPackets = self->m_rawIsoCounter.Packet( cycle, data[ 3 ],
+		payloadLen > 0, dropped );
+	if ( payloadLen == 0 )
+		return RAW1394_ISO_OK;
+	if ( d_all && lostPackets != 0 )
+		fprintf( stderr, "Raw iso: lost packets before cycle %u "
+			"(DBC %d): %d\n", cycle, data[ 3 ], lostPackets );
+
 	DifFrameAligner &aligner = self->m_rawIsoAligner;
-	aligner.Append( payload, payloadLen );
+	aligner.Append( payload, payloadLen, lostPackets );
 
 	// Deliver whole frames.  The aligner locks onto the header block of
 	// channel 0, DIF sequence 0, checks every frame for continuity and
@@ -520,6 +547,23 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 	unsigned char *frame;
 	while ( ( frame = aligner.GetFrame() ) != NULL )
 	{
+		self->m_rawIsoNoLockWarned = false;
+
+		// Frames lost to a broken stream (lost or short packets) before
+		// this one are not written: they count as dropped, posted before
+		// this frame is queued so that -lockstep fills them in here.
+		int lost = aligner.TakeDroppedFrames();
+		if ( lost > 0 )
+		{
+			pthread_mutex_lock( &self->mutex );
+			self->lostFrames += lost;
+			pthread_mutex_unlock( &self->mutex );
+			if ( d_all )
+				fprintf( stderr, "DIF frame alignment: stream broken "
+					"(lost or short packets), %d frame(s) lost, "
+					"resynced\n", lost );
+		}
+
 		if ( d_all && aligner.GetLocks() != self->m_rawIsoLocks )
 		{
 			self->m_rawIsoLocks = aligner.GetLocks();
@@ -617,16 +661,19 @@ iec61883Reader::RawDvIsoHandler( raw1394handle_t handle, unsigned char *data,
 		aligner.ConsumeFrame();
 	}
 
-	// Frames lost to a broken stream (lost or short packets) are not
-	// written; report them as damaged frames.
-	int lost = aligner.TakeDroppedFrames();
-	if ( lost > 0 )
+	// A stream that never locks would write nothing and say nothing:
+	// warn once after about a second of data.
+	if ( !aligner.IsLocked() && !self->m_rawIsoNoLockWarned &&
+		aligner.GetUnlockedFrames() >= 30 )
 	{
-		self->badFrames += lost;
-		if ( d_all )
-			fprintf( stderr, "DIF frame alignment: stream broken "
-				"(lost or short packets), dropped %d frame(s), "
-				"resyncing\n", lost );
+		self->m_rawIsoNoLockWarned = true;
+		sendEvent( "Warning: no DVCPRO frame lock after %d frames' worth of "
+			"data; the stream does not match the expected frame size of "
+			"%d bytes (%s)", aligner.GetUnlockedFrames(),
+			self->m_rawIsoFrameSize,
+			self->m_rawIsoFrameSize == DVCPROHD_PAL_FRAME_SIZE ||
+			self->m_rawIsoFrameSize == DVCPRO50_PAL_FRAME_SIZE ?
+			"50 Hz" : "60 Hz" );
 	}
 
 	return RAW1394_ISO_OK;
@@ -867,7 +914,9 @@ bool iec61883Reader::StartReceive()
 		// DIF sequence 0: 4 channels for DVCPRO HD (1080i, or two
 		// 720p frames A=ch0+1, B=ch2+3), 2 for DVCPRO50.
 		m_rawIsoAligner.Init( m_rawIsoFrameSize, probeFn >= 2 ? 4 : 2 );
+		m_rawIsoCounter.Reset();
 		m_rawIsoLocks = 0;
+		m_rawIsoNoLockWarned = false;
 		// DVCPRO HD cameras may report APT=1 in DIF headers;
 		// fix to APT=4 so decoders use correct shuffle tables.
 		// Also normalizes FSC and reserved bits per channel.

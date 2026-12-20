@@ -43,6 +43,9 @@ protected:
 	/// our inFrames queue did not contain available frames
 	int droppedFrames;
 	int badFrames;
+	/// frames that never made it out of the receiver because FireWire
+	/// packets were lost (DVCPRO raw iso: broken or missing frames)
+	int lostFrames;
 
 	/// a pointer to the frame which is currently been transmitted
 	Frame	*currentFrame;
@@ -65,6 +68,7 @@ public:
 	void DoneWithFrame( Frame* );
 	int GetDroppedFrames( void );
 	int GetBadFrames( void );
+	int GetLostFrames( void );
 	int GetOutQueueSize( void )
 	{
 		return outFrames.size();
@@ -146,6 +150,8 @@ private:
 	/// Raw iso receive mode (bypasses libiec61883 DV frame buffer)
 	bool m_rawIsoMode;
 	raw1394handle_t m_rawIsoHandle;
+	/// finds lost packets from the CIP DBC and the receive cycle
+	DifPacketCounter m_rawIsoCounter;
 	/// reassembles whole, continuous DIF frames from the iso payloads
 	DifFrameAligner m_rawIsoAligner;
 	int m_rawIsoFrameSize;
@@ -153,6 +159,8 @@ private:
 	bool m_rawIsoSynced;
 	/// aligner lock count last reported (debug output)
 	int m_rawIsoLocks;
+	/// the "no frame lock" warning was printed (until the next lock)
+	bool m_rawIsoNoLockWarned;
 
 public:
 
