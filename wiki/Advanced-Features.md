@@ -49,7 +49,7 @@ DVCPRO50 and DVCPRO HD devices transmit via raw isochronous mode rather than the
 
 ### DVCPRO HD Specifics
 
-DVCPRO HD uses 4-channel DIF interleaving. Frame alignment is performed by detecting DIF Sequence Number (DSN) transitions (DSN=9 to DSN=0) at channel boundaries.
+DVCPRO HD uses 4-channel DIF interleaving (DVCPRO50: 2 channels). Frames are aligned on the header block of channel 0, DIF sequence 0 (channel identity from the FSC and FSP bits), which works for 60 Hz (DIF sequences 0-9) and 50 Hz (0-11) streams alike. Every frame is checked for continuity: each DIF sequence header must be where expected and the next frame must start right after it. A frame broken by a lost or short FireWire packet is dropped (reported as a damaged frame) and capture resyncs on the next whole frame.
 
 For 720p content, the 4 channels are split into two logical frames (Frame A from channels 0+1, Frame B from channels 2+3), with channel identity determined by the FSC and FSP bits.
 

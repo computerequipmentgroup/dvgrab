@@ -1,6 +1,27 @@
 dvgrab R E L E A S E   N O T E S
 
 -------
+unreleased
+-------
+
+* Fix DVCPRO50 / DVCPRO HD frame alignment in raw iso capture
+  (computerequipmentgroup).  Frames are now aligned on the header block of
+  channel 0, DIF sequence 0, and every frame is checked for continuity:
+  - 1080i50 / 720p50 frames came out broken: 50 Hz streams have DIF
+    sequences 0..11, so the search for a sequence 9 -> 0 transition fell
+    back to an arbitrary header.
+  - 60 Hz: a 9 -> 0 transition starts every channel, not only a frame, so
+    alignment could land on channel 1..3 and every frame mixed the
+    channels of two camera frames (720p: frames A/B of two periods).
+  - After one lost or short packet every later frame stayed shifted until
+    dvgrab was restarted.  Now the broken frame is dropped, reported as a
+    damaged frame, and capture resyncs on the next whole frame.
+  The DVCPRO HD channel reordering and header normalisation are unchanged.
+* Add a standalone test for the alignment (tests/run.sh, make check) that
+  runs without FireWire hardware or libraries.
+* Remove the stray dvgrab-fix4 binary from the repository.
+
+-------
 v3.6.1
 -------
 
