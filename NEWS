@@ -14,8 +14,17 @@ unreleased
     alignment could land on channel 1..3 and every frame mixed the
     channels of two camera frames (720p: frames A/B of two periods).
   - After one lost or short packet every later frame stayed shifted until
-    dvgrab was restarted.  Now the broken frame is dropped, reported as a
-    damaged frame, and capture resyncs on the next whole frame.
+    dvgrab was restarted.  Now the broken frame is dropped and capture
+    resyncs on the next whole frame.
+  Lost packets are also found from the CIP data block counter (DBC) and
+  the receive cycle, so a gap of exactly whole frames in mid-frame can no
+  longer splice two camera frames into one, and the frames lost in a long
+  gap are counted.  A frame is written as soon as its last block arrives
+  (no longer one frame late, and the last frame before a stop is kept).
+  Lost frames count as dropped frames ("frame lost near ..."), so
+  -lockstep fills them in and -lockstep_maxdrops / _totaldrops apply.  A
+  stream that does not lock (frame size not matching the stream) now
+  prints a warning after about a second.
   The DVCPRO HD channel reordering and header normalisation are unchanged.
 * Add a standalone test for the alignment (tests/run.sh, make check) that
   runs without FireWire hardware or libraries.

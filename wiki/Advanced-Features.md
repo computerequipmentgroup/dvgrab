@@ -49,7 +49,7 @@ DVCPRO50 and DVCPRO HD devices transmit via raw isochronous mode rather than the
 
 ### DVCPRO HD Specifics
 
-DVCPRO HD uses 4-channel DIF interleaving (DVCPRO50: 2 channels). Frames are aligned on the header block of channel 0, DIF sequence 0 (channel identity from the FSC and FSP bits), which works for 60 Hz (DIF sequences 0-9) and 50 Hz (0-11) streams alike. Every frame is checked for continuity: each DIF sequence header must be where expected and the next frame must start right after it. A frame broken by a lost or short FireWire packet is dropped (reported as a damaged frame) and capture resyncs on the next whole frame.
+DVCPRO HD uses 4-channel DIF interleaving (DVCPRO50: 2 channels). Frames are aligned on the header block of channel 0, DIF sequence 0 (channel identity from the FSC and FSP bits), which works for 60 Hz (DIF sequences 0-9) and 50 Hz (0-11) streams alike. Every frame is checked for continuity: each DIF sequence header must be where expected, the channels must all differ, the frame must end with the last video block, and no FireWire packet may have been lost inside it (lost packets are found from the CIP data block counter, DBC, and sized with the receive cycle). A frame broken by a lost or short packet is dropped and counted as a dropped frame ("frame lost near", filled in by `-lockstep`), and capture resyncs on the next whole frame. If no frame lock is found after about a second, dvgrab warns that the stream does not match the expected frame size.
 
 For 720p content, the 4 channels are split into two logical frames (Frame A from channels 0+1, Frame B from channels 2+3), with channel identity determined by the FSC and FSP bits.
 
