@@ -29,6 +29,11 @@
 // CIP-only packets are mixed in as a camera sends them.  The headers of
 // the HD streams carry APT 1, as the Panasonic HVX200 sends them.
 //
+// The CIP DBC counts the data blocks (480 bytes) of every data packet
+// the camera sent, lost ones included (IEC 61883-1), and every packet
+// uses one iso cycle; the receiver sees the cycle as libraw1394 reports
+// it (real receive timestamps, synthesised, or a `dropped` count).
+//
 // Every DIF block carries a marker (camera frame, channel, sequence,
 // block) in its last 8 bytes, so a test can tell whether an output frame
 // is whole, from one camera frame and in channel order.
@@ -286,22 +291,33 @@ struct Stream
 			return packets[ i ].keep - packets[ i ].keep % DIF_BLOCK_SIZE;
 		return f->payload;
 	}
-	// The frames a correct receiver delivers: every frame received whole
-	// whose successor's first DIF block was received too (the aligner
-	// needs it to see that the frame is complete).
+	void Lose( int first, int n )
+	{
+		for ( int i = first; i < first + n; i++ )
+			packets[ i ].lost = true;
+	}
+	// The frames a correct receiver delivers: every frame received whole.
 	vector< int > Expected() const
 	{
 		vector< int > out;
 		int ppf = f->PacketsPerFrame();
-		for ( int fr = 0; fr + 1 < frames; fr++ )
+		for ( int fr = 0; fr < frames; fr++ )
 		{
 			bool whole = corrupted.count( fr ) == 0;
 			for ( int j = 0; j < ppf && whole; j++ )
 				whole = Received( Index( fr, j ) ) == f->payload;
-			if ( whole && Received( Index( fr + 1, 0 ) ) >= DIF_BLOCK_SIZE )
+			if ( whole )
 				out.push_back( fr );
 		}
 		return out;
+	}
+	// Camera frames lost between the first and the last delivered frame.
+	int ExpectedDropped() const
+	{
+		vector< int > e = Expected();
+		if ( e.empty() )
+			return 0;
+		return e.back() - e.front() + 1 - ( int ) e.size();
 	}
 	// Corrupt the DSEQ of one header block (an invalid packet).
 	void CorruptHeader( int frame, int ch, int seq )
@@ -309,6 +325,13 @@ struct Stream
 		unsigned char *b = &bytes[ ( size_t ) frame * f->FrameSize() +
 			ch * f->ChannelSize() + seq * DIF_SEQUENCE_SIZE ];
 		b[ 1 ] = ( b[ 1 ] & 0x0F ) | ( ( ( seq + 5 ) % 16 ) << 4 );
+		corrupted.insert( frame );
+	}
+	// Flip the FSC bit of a frame's first header (a bit error that hides
+	// the frame start).
+	void CorruptFrameStart( int frame )
+	{
+		bytes[ ( size_t ) frame * f->FrameSize() + 1 ] ^= 0x08;
 		corrupted.insert( frame );
 	}
 };
@@ -330,23 +353,55 @@ static void CipHeader( unsigned char *h, const Format &f, int dbc, int fmt )
 // Receiver (mirrors iec61883Reader::RawDvIsoHandler)
 // ---------------------------------------------------------------------
 
+/// What the iso layer tells about lost packets
+enum IsoInfo
+{
+	ISO_CYCLES,     // juju with receive timestamps: real cycle per packet
+	ISO_NO_CYCLES,  // no usable cycle (synthesised as consecutive)
+	ISO_DROPPED     // old raw1394 kernel ABI: `dropped` count, no cycles
+};
+
 struct Receiver
 {
 	const Format *f;
+	DifPacketCounter counter;
 	DifFrameAligner aligner;
 	vector< int > frames;
 	int dropped;
 	int bad;
+	int lateCounts;   // frames whose preceding losses were not counted yet
 	string name;
+	IsoInfo iso;
+	bool dbcUsable;   // false: the camera sends DBC 0 in every packet
+	// iso state of the sender
+	int cycle;
+	int dbcBase;
+	int synthCycle;
+	unsigned int pendingDropped;
 
-	void Init( const Format &fmt, const string &caseName )
+	void Init( const Format &fmt, const string &caseName,
+		IsoInfo isoInfo = ISO_CYCLES, bool dbc = true )
 	{
 		f = &fmt;
 		name = caseName;
+		iso = isoInfo;
+		dbcUsable = dbc;
+		counter.Reset();
 		aligner.Init( fmt.FrameSize(), fmt.channels );
 		frames.clear();
 		dropped = 0;
 		bad = 0;
+		lateCounts = 0;
+		cycle = RandRange( 0, 7999 );
+		dbcBase = RandRange( 0, 255 );
+		synthCycle = RandRange( 0, 7999 );
+		pendingDropped = 0;
+	}
+
+	void Restart()
+	{
+		counter.Reset();
+		aligner.Reset();
 	}
 
 	bool VerifyFrame( const unsigned char *frame, int *camFrame )
@@ -408,18 +463,27 @@ struct Receiver
 		return true;
 	}
 
-	void Packet( const unsigned char *data, unsigned int len, int tag )
+	// One received packet, as RawDvIsoHandler sees it
+	void Packet( const unsigned char *data, unsigned int len, int tag,
+		int pktCycle, unsigned int pktDropped )
 	{
 		if ( tag != 1 )
 			return;
 		const unsigned char *payload = NULL;
 		int payloadLen = DifCipPayload( data, len, &payload );
-		if ( payloadLen <= 0 )
+		if ( payloadLen < 0 )
 			return;
-		aligner.Append( payload, payloadLen );
+		int lost = counter.Packet( pktCycle, data[ 3 ], payloadLen > 0,
+			pktDropped );
+		if ( payloadLen == 0 )
+			return;
+		aligner.Append( payload, payloadLen, lost );
 		unsigned char *frame;
 		while ( ( frame = aligner.GetFrame() ) != NULL )
 		{
+			// The frames lost before this one are known when it comes
+			// out (the reader posts them first, for -lockstep).
+			dropped += aligner.TakeDroppedFrames();
 			if ( f->fixApt >= 0 && f->FrameSize() >= 480000 )
 				DifNormalizeHdFrame( frame, f->FrameSize(), f->fixApt,
 					aligner.GetScratch() );
@@ -428,14 +492,45 @@ struct Receiver
 			int camFrame = -1;
 			if ( !VerifyFrame( frame, &camFrame ) )
 				bad++;
+			if ( !frames.empty() && dropped != camFrame - frames.front() -
+				( int ) frames.size() )
+				lateCounts++;
 			frames.push_back( camFrame );
 			aligner.ConsumeFrame();
 		}
 		dropped += aligner.TakeDroppedFrames();
 	}
 
+	// The sender puts one packet on the bus per cycle; a lost packet
+	// still uses up its cycle.
+	void Send( unsigned char *pkt, unsigned int len, bool lost )
+	{
+		int c = cycle;
+		cycle = ( cycle + 1 ) % 8000;
+		if ( lost )
+		{
+			pendingDropped++;
+			return;
+		}
+		int pktCycle = -1;
+		unsigned int pktDropped = 0;
+		if ( iso == ISO_CYCLES )
+			pktCycle = c | ( RandRange( 0, 7 ) << 13 );  // seconds bits
+		else if ( iso == ISO_NO_CYCLES )
+		{
+			pktCycle = synthCycle;
+			synthCycle = ( synthCycle + 1 ) % 8000;
+		}
+		else
+			pktDropped = pendingDropped;
+		pendingDropped = 0;
+		Packet( pkt, len, 1, pktCycle, pktDropped );
+	}
+
 	// Send a stream: a few foreign packets first, then the data packets
-	// from s.start on with an empty CIP packet after every 15th.
+	// from s.start on with an empty CIP packet before every 15th (lost
+	// too inside a burst).  DBC counts the data blocks of every data
+	// packet the camera sent, lost ones included.
 	void Feed( const Stream &s, int from = -1, int to = -1 )
 	{
 		unsigned char pkt[ 8 + 1920 ];
@@ -444,28 +539,26 @@ struct Receiver
 			// MPEG2-TS (FMT 0x20) and a non-CIP packet must be ignored
 			CipHeader( pkt, *f, 0, 0x20 );
 			memset( pkt + 8, 0, f->payload );
-			Packet( pkt, 8 + f->payload, 1 );
-			Packet( pkt, 8 + f->payload, 0 );
+			Packet( pkt, 8 + f->payload, 1, -1, 0 );
+			Packet( pkt, 8 + f->payload, 0, -1, 0 );
 			from = s.start;
 		}
 		if ( to < 0 )
 			to = s.packets.size();
-		int dbc = 0;
+		int step = f->payload / 480;
 		for ( int i = from; i < to; i++ )
 		{
+			int dbc = dbcUsable ? ( dbcBase + i * step ) & 0xFF : 0;
 			if ( i % 15 == 14 )
 			{
 				CipHeader( pkt, *f, dbc, 0 );
-				Packet( pkt, 8, 1 );
+				Send( pkt, 8, s.packets[ i ].lost && i > 0 &&
+					s.packets[ i - 1 ].lost );
 			}
-			int n = s.Received( i );
-			int len = s.packets[ i ].keep >= 0 ? s.packets[ i ].keep : n;
-			if ( s.packets[ i ].lost )
-				continue;
+			int len = s.packets[ i ].keep >= 0 ? s.packets[ i ].keep : f->payload;
 			CipHeader( pkt, *f, dbc, 0 );
 			memcpy( pkt + 8, &s.bytes[ ( size_t ) i * f->payload ], len );
-			Packet( pkt, 8 + len, 1 );
-			dbc = ( dbc + f->payload / 480 ) & 0xFF;
+			Send( pkt, 8 + len, s.packets[ i ].lost );
 		}
 	}
 };
@@ -487,27 +580,44 @@ static string Join( const vector< int > &v )
 	return s;
 }
 
-// Run one stream and compare against what a correct receiver delivers.
-// expectDropped < 0: only require at least one dropped frame per fault.
-static void RunCase( const Stream &s, const string &name, int expectDropped,
-	int faults )
+static const char *IsoName( IsoInfo iso )
 {
+	return iso == ISO_CYCLES ? "cycles" : iso == ISO_NO_CYCLES ?
+		"no cycles" : "dropped count";
+}
+
+// Run one stream and compare against what a correct receiver delivers:
+// every whole frame, nothing else, and the frames in between counted as
+// dropped.  exactDrops false: the receiver cannot know the length of a
+// long gap (no cycles, DBC wraps), so it must count between 1 per fault
+// and the real number.  resyncs: frames broken while locked (-1: any).
+static void RunCase( const Stream &s, const string &caseName, int resyncs,
+	IsoInfo iso = ISO_CYCLES, bool exactDrops = true, bool dbc = true )
+{
+	string name = caseName + " [" + IsoName( iso ) + ( dbc ? "" : ", DBC 0" ) + "]";
 	Receiver r;
-	r.Init( *s.f, name );
+	r.Init( *s.f, name, iso, dbc );
 	r.Feed( s );
 	vector< int > expected = s.Expected();
+	int expectDropped = s.ExpectedDropped();
 
 	CHECK( r.bad == 0, "%s: %d broken frame(s) delivered", name.c_str(), r.bad );
 	CHECK( r.frames == expected, "%s: delivered [%s], expected [%s]",
 		name.c_str(), Join( r.frames ).c_str(), Join( expected ).c_str() );
-	if ( expectDropped >= 0 )
+	if ( exactDrops )
+	{
 		CHECK( r.dropped == expectDropped, "%s: dropped %d, expected %d",
 			name.c_str(), r.dropped, expectDropped );
+		CHECK( r.lateCounts == 0, "%s: %d frame(s) out before the losses "
+			"ahead of them were counted", name.c_str(), r.lateCounts );
+	}
 	else
-		CHECK( r.dropped >= faults, "%s: dropped %d, expected >= %d",
-			name.c_str(), r.dropped, faults );
-	CHECK( r.aligner.GetResyncs() == faults, "%s: %d resyncs, expected %d",
-		name.c_str(), r.aligner.GetResyncs(), faults );
+		CHECK( r.dropped >= ( resyncs > 0 ? resyncs : 1 ) &&
+			r.dropped <= expectDropped, "%s: dropped %d, expected 1..%d",
+			name.c_str(), r.dropped, expectDropped );
+	if ( resyncs >= 0 )
+		CHECK( r.aligner.GetResyncs() == resyncs, "%s: %d resyncs, expected %d",
+			name.c_str(), r.aligner.GetResyncs(), resyncs );
 }
 
 static const int normalOrder[ 4 ] = { 0, 1, 2, 3 };
@@ -533,74 +643,136 @@ static int StartInChannel( const Format &f, int ch )
 	return ch * ppc + RandRange( ch == 0 ? 1 : 0, ppc - 1 );
 }
 
+static int RandomStart( const Format &f )
+{
+	return StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+}
+
 static void TestFormat( const Format &f )
 {
 	Stream s;
 	int ppf = f.PacketsPerFrame();
+	// DBC wraps every 256 blocks: 256 / blocks per packet data packets
+	int dbcWrap = 256 / ( f.payload / 480 );
 
 	// Clean stream, capture starting in every channel (incl. at the very
-	// first packet): every whole frame comes out, nothing dropped.
+	// first packet): every whole frame comes out, the last one too,
+	// nothing dropped.
 	s.Build( f, kFrames, normalOrder );
 	s.start = 0;
-	RunCase( s, CaseName( f, "clean, start at frame start" ), 0, 0 );
+	RunCase( s, CaseName( f, "clean, start at frame start" ), 0 );
 	for ( int ch = 0; ch < f.channels; ch++ )
 	{
 		s.start = StartInChannel( f, ch );
-		RunCase( s, CaseName( f, "clean, start in channel", ch, s.start ), 0, 0 );
+		RunCase( s, CaseName( f, "clean, start in channel", ch, s.start ), 0 );
 	}
 
 	// One lost packet in the middle of a frame, at its first and at its
-	// last packet, starting in a random channel.
+	// last packet, starting in a random channel: only that frame is lost,
+	// whatever the iso layer tells, even with an unusable DBC.
 	int cases[ 3 ] = { RandRange( 1, ppf - 2 ), 0, ppf - 1 };
 	for ( int c = 0; c < 3; c++ )
 	{
 		s.Build( f, kFrames, normalOrder );
-		s.start = StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+		s.start = RandomStart( f );
 		int d = 3, j = cases[ c ];
 		s.packets[ s.Index( d, j ) ].lost = true;
-		// Losing a frame's first packet also costs the frame before it:
-		// nothing proves that frame complete.
-		RunCase( s, CaseName( f, "lost packet", d, j ), j == 0 ? 2 : 1, 1 );
+		RunCase( s, CaseName( f, "lost packet", d, j ), 1 );
+		RunCase( s, CaseName( f, "lost packet", d, j ), 1, ISO_NO_CYCLES );
+		RunCase( s, CaseName( f, "lost packet", d, j ), 1, ISO_DROPPED );
+		RunCase( s, CaseName( f, "lost packet", d, j ), 1, ISO_NO_CYCLES,
+			true, false );
 	}
 
 	// A short packet (truncated payload)
 	for ( int c = 0; c < 3; c++ )
 	{
 		s.Build( f, kFrames, normalOrder );
-		s.start = StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+		s.start = RandomStart( f );
 		int d = 4, j = c == 0 ? 0 : RandRange( 0, ppf - 1 );
 		int keep = c == 1 ? 40 : RandRange( 1, f.payload - 1 );
 		s.packets[ s.Index( d, j ) ].keep = keep;
-		bool headerLost = j == 0 && keep < DIF_BLOCK_SIZE;
-		RunCase( s, CaseName( f, "short packet", j, keep ), headerLost ? 2 : 1, 1 );
+		RunCase( s, CaseName( f, "short packet", j, keep ), 1 );
 	}
 
-	// A burst loss of more than a frame
+	// Burst losses starting in mid-frame: of more than a frame, and of
+	// exactly 1..3 frames' worth of data packets (a gap the DIF layout
+	// alone cannot see: every block lands where a frame expects it).
+	for ( int k = 0; k <= 3; k++ )
 	{
-		s.Build( f, kFrames + 2, normalOrder );
-		s.start = StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+		s.Build( f, kFrames + 4, normalOrder );
+		s.start = RandomStart( f );
 		int first = s.Index( 3, RandRange( 1, ppf - 1 ) );
-		int n = ppf + RandRange( 1, ppf / 2 );
-		for ( int i = first; i < first + n; i++ )
-			s.packets[ i ].lost = true;
-		RunCase( s, CaseName( f, "burst loss", first, n ), -1, 1 );
+		int n = k == 0 ? ppf + RandRange( 1, ppf / 2 ) : k * ppf;
+		s.Lose( first, n );
+		RunCase( s, CaseName( f, "burst loss", first, n ), 1 );
+		RunCase( s, CaseName( f, "burst loss", first, n ), 1, ISO_DROPPED );
+		// Without cycles only DBC tells the gap's length, modulo its wrap
+		RunCase( s, CaseName( f, "burst loss", first, n ), 1, ISO_NO_CYCLES,
+			n < dbcWrap );
+	}
+
+	// Whole frames lost at a frame boundary: nothing is broken, frames
+	// before and after come out and the gap is counted.
+	for ( int k = 1; k <= 3; k++ )
+	{
+		s.Build( f, kFrames + 4, normalOrder );
+		s.start = RandomStart( f );
+		s.Lose( s.Index( 3, 0 ), k * ppf );
+		RunCase( s, CaseName( f, "frames lost at a boundary", k ), 0 );
+		RunCase( s, CaseName( f, "frames lost at a boundary", k ), 0,
+			ISO_NO_CYCLES, k * ppf < dbcWrap );
+	}
+
+	// Only empty packets lost: nothing to drop
+	{
+		s.Build( f, kFrames, normalOrder );
+		s.start = RandomStart( f );
+		Receiver r;
+		r.Init( f, CaseName( f, "lost empty packets" ), ISO_CYCLES );
+		// Feed by hand: drop the empty packet before data packet 14 + 15m
+		unsigned char pkt[ 8 + 1920 ];
+		int step = f.payload / 480;
+		for ( int i = s.start; i < ( int ) s.packets.size(); i++ )
+		{
+			int dbc = ( r.dbcBase + i * step ) & 0xFF;
+			if ( i % 15 == 14 )
+			{
+				CipHeader( pkt, f, dbc, 0 );
+				r.Send( pkt, 8, i % 45 == 44 );
+			}
+			CipHeader( pkt, f, dbc, 0 );
+			memcpy( pkt + 8, &s.bytes[ ( size_t ) i * f.payload ], f.payload );
+			r.Send( pkt, 8 + f.payload, false );
+		}
+		CHECK( r.frames == s.Expected() && r.dropped == 0 && r.bad == 0 &&
+			r.aligner.GetResyncs() == 0, "%s: delivered [%s], dropped %d",
+			r.name.c_str(), Join( r.frames ).c_str(), r.dropped );
 	}
 
 	// An invalid header in the middle of a frame
 	{
 		s.Build( f, kFrames, normalOrder );
-		s.start = StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+		s.start = RandomStart( f );
 		s.CorruptHeader( 3, f.channels - 1, f.seqPerChannel / 2 );
-		RunCase( s, CaseName( f, "corrupt header" ), 1, 1 );
+		RunCase( s, CaseName( f, "corrupt header" ), 1 );
+	}
+
+	// A bit error in a frame's first header costs that frame only
+	{
+		s.Build( f, kFrames, normalOrder );
+		s.start = RandomStart( f );
+		s.CorruptFrameStart( 4 );
+		RunCase( s, CaseName( f, "corrupt frame start" ), 1 );
 	}
 
 	// Two lost packets in different frames
 	{
 		s.Build( f, kFrames + 2, normalOrder );
-		s.start = StartInChannel( f, RandRange( 0, f.channels - 1 ) );
+		s.start = RandomStart( f );
 		s.packets[ s.Index( 2, RandRange( 1, ppf - 1 ) ) ].lost = true;
 		s.packets[ s.Index( 6, RandRange( 1, ppf - 1 ) ) ].lost = true;
-		RunCase( s, CaseName( f, "two lost packets" ), 2, 2 );
+		RunCase( s, CaseName( f, "two lost packets" ), 2 );
 	}
 
 	// Random trials: random start, one random fault
@@ -614,9 +786,8 @@ static void TestFormat( const Format &f )
 			s.packets[ s.Index( d, j ) ].lost = true;
 		else
 			s.packets[ s.Index( d, j ) ].keep = RandRange( 0, f.payload - 1 );
-		bool headerLost = j == 0 && s.Received( s.Index( d, j ) ) == 0;
 		RunCase( s, CaseName( f, kind ? "random short packet" : "random lost packet",
-			s.start, s.Index( d, j ) ), headerLost ? 2 : 1, 1 );
+			s.start, s.Index( d, j ) ), 1, ( IsoInfo ) RandRange( 0, 2 ) );
 	}
 
 	// Reader restart (-record-start re-arm, interactive stop/start): a
@@ -628,13 +799,14 @@ static void TestFormat( const Format &f )
 		r.Init( f, CaseName( f, "restart" ) );
 		r.Feed( s, 0, s.Index( 3, ppf / 3 ) );
 		size_t before = r.frames.size();
-		r.aligner.Reset();
+		r.Restart();
 		int restart = s.Index( 4, RandRange( 1, ppf - 1 ) );
+		r.cycle = RandRange( 0, 7999 );
 		r.Feed( s, restart, -1 );
 		vector< int > want;
 		for ( int i = 0; i < 3; i++ )
 			want.push_back( i );
-		for ( int i = 5; i < kFrames - 1; i++ )
+		for ( int i = 5; i < kFrames; i++ )
 			want.push_back( i );
 		CHECK( r.bad == 0, "%s: broken frames", r.name.c_str() );
 		CHECK( before == 3 && r.frames == want, "%s: delivered [%s]",
@@ -656,10 +828,195 @@ static void TestHdChannelOrder( const Format &f )
 		s.Build( f, kFrames, orders[ o ] );
 		s.start = RandRange( 0, f.PacketsPerFrame() - 1 );
 		RunCase( s, CaseName( f, "channel order", orders[ o ][ 1 ],
-			orders[ o ][ 2 ] ), 0, 0 );
+			orders[ o ][ 2 ] ), 0 );
 		s.packets[ s.Index( 3, RandRange( 1, f.PacketsPerFrame() - 1 ) ) ].lost = true;
 		RunCase( s, CaseName( f, "channel order + lost packet",
-			orders[ o ][ 1 ], orders[ o ][ 2 ] ), 1, 1 );
+			orders[ o ][ 1 ], orders[ o ][ 2 ] ), 1 );
+	}
+}
+
+// With a camera whose DBC is useless, the DIF layout still catches a
+// lost stretch of whole channels: the frame would repeat a channel.
+static void TestChannelGap( const Format &f )
+{
+	if ( f.channels < 2 )
+		return;
+	int ppc2 = 2 * f.ChannelSize() / f.payload;   // two channels' packets
+	Stream s;
+	s.Build( f, kFrames, normalOrder );
+	s.start = RandomStart( f );
+	int first = s.Index( 3, f.channels == 4 ? 0 : RandRange( 1, 5 ) );
+	if ( f.channels == 4 )
+		first += RandRange( 1, 5 );
+	int n = f.channels == 4 ? ppc2 : ppc2 / 2;
+	s.Lose( first, n );
+	RunCase( s, CaseName( f, "lost whole channels, DBC unusable", first, n ),
+		1, ISO_NO_CYCLES, false, false );
+}
+
+// A frame size that does not match the stream never locks; the reader
+// can tell (GetUnlockedFrames) and warn.
+static void TestWrongFrameSize()
+{
+	const Format &f50 = formats[ 5 ];   // 1080i50
+	const Format &f60 = formats[ 4 ];   // 1080i60
+	for ( int w = 0; w < 2; w++ )
+	{
+		const Format &stream = w ? f60 : f50;
+		const Format &assumed = w ? f50 : f60;
+		Stream s;
+		s.Build( stream, kFrames, normalOrder );
+		s.start = RandomStart( stream );
+		Receiver r;
+		r.Init( stream, CaseName( stream, "wrong frame size" ) );
+		r.aligner.Init( assumed.FrameSize(), assumed.channels );
+		r.Feed( s );
+		CHECK( r.frames.empty() && r.dropped == 0 && !r.aligner.IsLocked() &&
+			r.aligner.GetUnlockedFrames() >= ( kFrames - 2 ) * stream.FrameSize() /
+			assumed.FrameSize(), "%s: frames %d, unlocked frames %d",
+			r.name.c_str(), ( int ) r.frames.size(), r.aligner.GetUnlockedFrames() );
+	}
+}
+
+// DifPacketCounter on its own: packets of one channel, one data packet
+// in 16 slots replaced by an empty one, lost slots chosen by the test.
+struct CounterRun
+{
+	DifPacketCounter c;
+	int slot, dataSent, dbc, cycle, step;
+	unsigned int pending;
+
+	void Init( int dbcStep )
+	{
+		c.Reset();
+		slot = 0;
+		dataSent = 0;
+		dbc = RandRange( 0, 255 );
+		cycle = RandRange( 0, 7999 );
+		step = dbcStep;
+		pending = 0;
+	}
+	// Send one slot; returns the counter's answer (0 for empty packets)
+	// or -2 if the slot was lost.  *wasData: it was a data packet.
+	int Slot( bool lost, IsoInfo iso, bool *wasData )
+	{
+		bool data = slot % 16 != 15;
+		*wasData = data;
+		int pktCycle = cycle;
+		int pktDbc = dbc;
+		slot++;
+		cycle = ( cycle + 1 ) % 8000;
+		if ( data )
+		{
+			dbc = ( dbc + step ) & 0xFF;
+			dataSent++;
+		}
+		if ( lost )
+		{
+			pending++;
+			return -2;
+		}
+		unsigned int dropped = iso == ISO_DROPPED ? pending : 0;
+		pending = 0;
+		return c.Packet( iso == ISO_CYCLES ? pktCycle : -1, pktDbc, data,
+			dropped );
+	}
+};
+
+static void TestPacketCounter()
+{
+	static const int steps[ 3 ] = { 1, 2, 4 };
+	for ( int si = 0; si < 3; si++ )
+	{
+		for ( int iso = 0; iso < 3; iso++ )
+		{
+			// Gaps of every length class: exact with cycles or a dropped
+			// count, modulo the DBC wrap without them.
+			for ( int t = 0; t < 60; t++ )
+			{
+				CounterRun r;
+				r.Init( steps[ si ] );
+				bool data;
+				int bad = 0;
+				for ( int i = 0; i < 200; i++ )
+					if ( r.Slot( false, ( IsoInfo ) iso, &data ) != 0 )
+						bad++;
+				int n = t < 20 ? RandRange( 1, 20 ) : t < 40 ?
+					RandRange( 20, 700 ) : RandRange( 700, 3000 );
+				int lostData = 0;
+				for ( int i = 0; i < n; i++ )
+				{
+					r.Slot( true, ( IsoInfo ) iso, &data );
+					lostData += data;
+				}
+				// the next data packet reports the gap
+				int got = 0;
+				do
+					got = r.Slot( false, ( IsoInfo ) iso, &data );
+				while ( !data );
+				int wrap = 256 / steps[ si ];
+				int want = iso == ISO_NO_CYCLES ? lostData % wrap : lostData;
+				CHECK( bad == 0 && got == want, "counter step %d %s: %d slots "
+					"(%d data) lost, got %d, expected %d (%d false gaps)",
+					steps[ si ], IsoName( ( IsoInfo ) iso ), n, lostData, got,
+					want, bad );
+				for ( int i = 0; i < 100; i++ )
+					if ( r.Slot( false, ( IsoInfo ) iso, &data ) != 0 )
+						bad++;
+				CHECK( bad == 0, "counter step %d: false gaps after a gap",
+					steps[ si ] );
+			}
+		}
+	}
+
+	// The DBC step changes (another format): relearned, at most one gap
+	{
+		CounterRun r;
+		r.Init( 4 );
+		bool data;
+		int gaps = 0;
+		for ( int i = 0; i < 100; i++ )
+			gaps += r.Slot( false, ISO_CYCLES, &data ) != 0;
+		r.step = 2;
+		for ( int i = 0; i < 400; i++ )
+			gaps += r.Slot( false, ISO_CYCLES, &data ) != 0;
+		CHECK( gaps <= 1, "DBC step change: %d gaps", gaps );
+	}
+
+	// A camera with DBC 0 everywhere: never trusted, no gaps
+	{
+		DifPacketCounter c;
+		int gaps = 0;
+		for ( int i = 0; i < 1000; i++ )
+			gaps += c.Packet( i % 8000, 0, i % 16 != 15, 0 ) != 0;
+		CHECK( gaps == 0, "DBC 0: %d gaps", gaps );
+	}
+
+	// Cycles that jump (no timestamps, batch boundaries) but DBC is
+	// continuous: no gap
+	{
+		DifPacketCounter c;
+		int gaps = 0, cyc = 0, dbc = 0;
+		for ( int i = 0; i < 2000; i++ )
+		{
+			cyc = ( cyc + ( i % 40 == 39 ? 3 : 1 ) ) % 8000;
+			bool data = i % 16 != 15;
+			gaps += c.Packet( cyc, dbc, data, 0 ) != 0;
+			if ( data )
+				dbc = ( dbc + 4 ) & 0xFF;
+		}
+		CHECK( gaps == 0, "jumping cycles: %d gaps", gaps );
+	}
+
+	// A DBC jump that is no whole number of packets: a gap of unknown
+	// length without cycles
+	{
+		DifPacketCounter c;
+		int dbc = 0;
+		for ( int i = 0; i < 50; i++, dbc += 4 )
+			c.Packet( -1, dbc & 0xFF, true, 0 );
+		int got = c.Packet( -1, ( dbc + 6 ) & 0xFF, true, 0 );
+		CHECK( got == DIF_GAP_UNKNOWN, "odd DBC jump: got %d", got );
 	}
 }
 
@@ -698,10 +1055,12 @@ static void TestHelpers()
 	const unsigned char *payload = NULL;
 	pkt[ 4 ] = 0x80;
 	CHECK( DifCipPayload( pkt, 8, &payload ) == 0, "empty CIP packet" );
+	CHECK( DifCipPayload( pkt, 4, &payload ) < 0, "no CIP header" );
 	CHECK( DifCipPayload( pkt, sizeof( pkt ), &payload ) == 480 &&
 		payload == pkt + 8, "DV packet" );
 	pkt[ 4 ] = 0xA0;
-	CHECK( DifCipPayload( pkt, sizeof( pkt ), &payload ) == 0, "MPEG2-TS packet" );
+	CHECK( DifCipPayload( pkt, sizeof( pkt ), &payload ) < 0, "MPEG2-TS packet" );
+	CHECK( DifCipPayload( pkt, 8, &payload ) < 0, "empty MPEG2-TS packet" );
 
 	// Bad geometry
 	DifFrameAligner a;
@@ -717,13 +1076,22 @@ int main( int argc, char **argv )
 	printf( "test_dif_align: seed %u\n", seed );
 
 	TestHelpers();
+	TestPacketCounter();
+	printf( "  %-20s %s\n", "packet counter", failures ? "FAILED" : "ok" );
 	for ( int i = 0; i < formatCount; i++ )
 	{
 		int before = failures;
 		TestFormat( formats[ i ] );
+		TestChannelGap( formats[ i ] );
 		if ( formats[ i ].channels == 4 )
 			TestHdChannelOrder( formats[ i ] );
 		printf( "  %-20s %s\n", formats[ i ].name,
+			failures == before ? "ok" : "FAILED" );
+	}
+	{
+		int before = failures;
+		TestWrongFrameSize();
+		printf( "  %-20s %s\n", "wrong frame size",
 			failures == before ? "ok" : "FAILED" );
 	}
 
