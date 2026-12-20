@@ -1,0 +1,23 @@
+# build outputs
+*.o
+/dvgrab
+/dvgrab-*
+/tests/test_dif_align
+
+# autotools outputs (config.h.in is tracked)
+.deps/
+autom4te.cache/
+/Makefile
+/Makefile.in
+/aclocal.m4
+/compile
+/config.h
+/config.h.in~
+/config.log
+/config.status
+/configure
+/configure~
+/depcomp
+/install-sh
+/missing
+/stamp-h1
