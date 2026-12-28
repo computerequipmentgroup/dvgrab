@@ -1740,11 +1740,27 @@ bool AVC::isHDV( int phyID ) const
 		AVC1394_CTYPE_STATUS | AVC1394_SUBUNIT_TYPE_TAPE_RECORDER | AVC1394_SUBUNIT_ID_0
 		| AVC1394_VCR_COMMAND_OUTPUT_SIGNAL_MODE | 0xFF, retry );
 	response = AVC1394_GET_OPERAND0( response );
-	fprintf( stderr, "AV/C output signal mode 0x%02x\n", response );
-	// Every MPEG-TS signal mode, 525-60 (0x1n) and 625-50 (0x9n): HDV 1080i
-	// (0x10), HDV 720p (0x1A), and the 12.5 and 6.25 Mb/s modes (0x14, 0x18)
-	// used by MicroMV and others. DV (0x00-0x08) and DVCPRO (0x70-0x7F) stay DV.
-	return ( response & 0x70 ) == 0x10;
+	// Bit 7 is 50 Hz. 0x1n is the MPEG-2 TS family: MPEG 25 Mb/s (0x10,
+	// HDV 1080i), 12.5 Mb/s (0x14), 6.25 Mb/s (0x18) and HDV 720p (0x1A).
+	// DV is 0x00/0x04/0x08 (SD, SDL, HD) and DVCPRO 0x7n: those stay DV.
+	bool mpegMode = ( response & 0x70 ) == 0x10;
+
+	// The tape signal mode does not cover every camera (MicroMV, D-VHS,
+	// Canon 25F), so also ask the unit what its output plug carries:
+	// OUTPUT PLUG SIGNAL FORMAT (opcode 0x18, plug 0), FMT 0x20 is MPEG-2 TS
+	// (IEC 61883-4), 0x00 DV (IEC 61883-2). The response byte order is the
+	// one AVC::Timecode reads: the first operand byte is the low byte.
+	quadlet_t request[ 2 ];
+	request[ 0 ] = AVC1394_CTYPE_STATUS | ( 0x1F << 19 ) /* unit */ | ( 0x7 << 16 ) /* id ignore */
+	               | ( 0x18 << 8 ) | 0x00;
+	request[ 1 ] = 0xFFFFFFFF;
+	quadlet_t *plug = avc1394_transaction_block( avc_handle, phyID, request, 2, retry );
+	int fmt = plug ? (int)( plug[ 1 ] & 0xFF ) : 0xFF;
+	bool mpegPlug = fmt != 0xFF && ( fmt & 0x3F ) == 0x20;
+
+	fprintf( stderr, "AV/C output signal mode 0x%02x, output plug format 0x%02x: %s\n",
+		response, fmt, mpegMode || mpegPlug ? "MPEG-2 TS" : "DV" );
+	return mpegMode || mpegPlug;
 }
 
 /** Start receiving DV frames
