@@ -1742,8 +1742,10 @@ bool AVC::isHDV( int phyID ) const
 	response = AVC1394_GET_OPERAND0( response );
 	// Bit 7 is 50 Hz. 0x1n is the MPEG-2 TS family: MPEG 25 Mb/s (0x10,
 	// HDV 1080i), 12.5 Mb/s (0x14), 6.25 Mb/s (0x18) and HDV 720p (0x1A).
+	// MicroMV is 0x24 (reported by a Sony MicroMV camera) and D-VHS 0x01.
 	// DV is 0x00/0x04/0x08 (SD, SDL, HD) and DVCPRO 0x7n: those stay DV.
-	bool mpegMode = ( response & 0x70 ) == 0x10;
+	int mode = response & 0x7F;
+	bool mpegMode = ( mode & 0x70 ) == 0x10 || mode == 0x24 || mode == 0x01;
 
 	// The tape signal mode does not cover every camera (MicroMV, D-VHS,
 	// Canon 25F), so also ask the unit what its output plug carries:
