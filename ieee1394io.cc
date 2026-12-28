@@ -1740,8 +1740,11 @@ bool AVC::isHDV( int phyID ) const
 		AVC1394_CTYPE_STATUS | AVC1394_SUBUNIT_TYPE_TAPE_RECORDER | AVC1394_SUBUNIT_ID_0
 		| AVC1394_VCR_COMMAND_OUTPUT_SIGNAL_MODE | 0xFF, retry );
 	response = AVC1394_GET_OPERAND0( response );
-// 	fprintf(stderr, "%s: 0x%x\n", __PRETTY_FUNCTION__, response);
-	return ( response == 0x10 || response == 0x90 || response == 0x1A || response == 0x9A );
+	fprintf( stderr, "AV/C output signal mode 0x%02x\n", response );
+	// Every MPEG-TS signal mode, 525-60 (0x1n) and 625-50 (0x9n): HDV 1080i
+	// (0x10), HDV 720p (0x1A), and the 12.5 and 6.25 Mb/s modes (0x14, 0x18)
+	// used by MicroMV and others. DV (0x00-0x08) and DVCPRO (0x70-0x7F) stay DV.
+	return ( response & 0x70 ) == 0x10;
 }
 
 /** Start receiving DV frames
